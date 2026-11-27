@@ -7,3 +7,4 @@ wandb/
 /data/*
 cam_setup.sh
 /manip.egg-info/
+/notebooks/random.ipynb

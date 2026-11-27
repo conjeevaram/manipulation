@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manip"
+version = "0.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "jax[cuda13]>=0.12.1",
+    "lerobot[feetech,core_scripts]==0.7.0",
+    "matplotlib>=3.11.2",
+]
+
+[dependency-groups]
+dev = [
+    "ruff",
+    "pytest",
+    "pandas-stubs>=3.1.0.261029",
+]
+
+[tool.setuptools]
+packages = ["tools"]
+
+[tool.ruff]
+line-length = 79
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

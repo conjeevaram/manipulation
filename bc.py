@@ -28,6 +28,16 @@ SEED = 0
 OUT = Path("outputs/bc" if USE_IMAGES else "outputs/bc_state_only")
 
 
+def soft_argmax(logits):
+    """one image: (H, W, K) logits -> (2 * K,) expected (x, y) per keypoint"""
+    H, W, K = logits.shape
+    attn = jax.nn.softmax(logits.reshape(H * W, K), axis=0)
+    ys, xs = jnp.meshgrid(
+        jnp.linspace(-1, 1, H), jnp.linspace(-1, 1, W), indexing="ij"
+    )
+    pos = jnp.stack([xs.ravel(), ys.ravel()], axis=-1) # (H*W, 2)
+    return (attn.T @ pos).ravel() # (K, 2) -> (2K,)
+
 class SpatialSoftmax(nn.Module):
     """(B, H, W, C) feature map -> (B, 2 * keypoints) expected positions"""
 
@@ -35,16 +45,8 @@ class SpatialSoftmax(nn.Module):
 
     @nn.compact
     def __call__(self, x):
-        B, H, W, _ = x.shape
-        x = nn.Conv(self.keypoints, (1, 1))(x) # (B, H, W, K)
-        x = x.reshape(B, H * W, self.keypoints)
-        attn = jax.nn.softmax(x, axis=1)
-        ys, xs = jnp.meshgrid(
-            jnp.linspace(-1, 1, H), jnp.linspace(-1, 1, W), indexing="ij"
-        )
-        pos = jnp.stack([xs.ravel(), ys.ravel()], axis=-1) # (H*W, 2)
-        kp = jnp.einsum("bpk,pc->bkc", attn, pos) # (B, K, 2)
-        return kp.reshape(B, -1)
+        x = nn.Conv(self.keypoints, (1, 1))(x) # already batch native
+        return jax.vmap(soft_argmax)(x)
 
 class BC(nn.Module):
     @nn.compact

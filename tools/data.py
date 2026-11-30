@@ -16,47 +16,69 @@ import pandas as pd
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 # config
-ROOT = Path(__file__).resolve().parents[1] / "data/t1a_demos_v1"
-REPO_ID = "conjeevaram/t1a_demos_v1"
-EXCLUDE = [14, 19]  # these episodes were clipped by the 25s limit
+DATA = Path(__file__).resolve().parents[1] / "data"
+DATASETS = [
+    {
+        "name": "t1a_demos_v1",
+        "exclude": [14, 19], # clipped eps
+        "marks": "ECNWS WCESN EWNSC SNEWC WCENS NESCW SCEWN WCNES CSENW NWECS",
+    },
+    {"name": "t1a_demos_v2", "exclude": [], "marks": "CNCECWCSCCNSEWCCCCCC"},
+]
 FPS = 30
-CHUNK = 1  # actions / sample (only used by make_dataset)
+CHUNK = 1 # actions / sample (only used by make_dataset)
 CAMERAS = ("overhead", "wrist")
-# imagenet  mean and std dev for image normalization
+N_VAL_NEW = 3 # last v2 episodes held out
+# imagenet mean and std dev for image normalization
 IMG_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMG_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-df = pd.read_parquet(ROOT / "data/chunk-000/file-000.parquet")
-EPISODES = []
-for e in sorted(df.episode_index.unique()):
-    if e not in EXCLUDE:
-        EPISODES.append(int(e))
-df = df[df.episode_index.isin(EPISODES)]
-all_state = np.stack(df["observation.state"].to_list())  # (N, 6)
-all_action = np.stack(df["action"].to_list())  # (N, 6)
-STATE_MEAN, STATE_STD = all_state.mean(0), all_state.std(0)
-ACTION_MEAN, ACTION_STD = all_action.mean(0), all_action.std(0)
+SETS = [] # datasets that exist on disk
+parts: list[pd.DataFrame] = []
+MARKS = ""
+for spec in DATASETS:
+    root = DATA / spec["name"]
+    if not root.exists():
+        continue
+    d = pd.concat(pd.read_parquet(f) for f in sorted(root.glob("data/chunk-*/file-*.parquet")))
+    marks = spec["marks"].replace(" ", "")
+    assert len(marks) == d.episode_index.nunique(), spec["name"]
+    d = d[~d.episode_index.isin(spec["exclude"])]
+    SETS.append({
+        "name": spec["name"], "root": root, "rows": len(d),
+        "episodes": sorted(int(e) for e in d.episode_index.unique()),
+        "action": np.stack(d["action"].to_list()),
+    })
+    parts.append(d.assign(episode_index=d.episode_index + len(MARKS)))
+    MARKS += marks
+df = pd.concat(parts, ignore_index=True)
+EPISODES = sorted(int(e) for e in df.episode_index.unique())
+all_state = np.stack(df["observation.state"].to_list())
+all_action = np.stack(df["action"].to_list())
+
+assert SETS[0]["name"] == "t1a_demos_v1"
+v1 = SETS[0]["rows"]
+N_V1 = len(DATASETS[0]["marks"].replace(" ", "")) # episodes in v1, with the excluded ones
+STATE_MEAN, STATE_STD = all_state[:v1].mean(0), all_state[:v1].std(0)
+ACTION_MEAN, ACTION_STD = all_action[:v1].mean(0), all_action[:v1].std(0)
 
 # we're about to divide by this, so want to make sure its not ~ 0
 assert (STATE_STD > 1e-3).all() and (ACTION_STD > 1e-3).all()
 
-MARKS = "ECNWS WCESN EWNSC SNEWC WCENS NESCW SCEWN WCNES CSENW NWECS"
-MARKS = MARKS.replace(" ", "")
-
-# hold out one random episode per mark, to diagnose training
+# hold out one random v1 ep, to diagnose training
 rng = np.random.default_rng(0)
 VAL = []
 for m in "CNEWS":
     candidates = []
     for e in EPISODES:
-        if MARKS[e] == m:
+        if e < N_V1 and MARKS[e] == m:
             candidates.append(e)
     VAL.append(int(rng.choice(candidates)))
 VAL.sort()
-TRAIN = []
-for e in EPISODES:
-    if e not in VAL:
-        TRAIN.append(e)
+
+# last recorded v2 eps
+VAL_NEW = EPISODES[-N_VAL_NEW:] if len(SETS) > 1 else []
+TRAIN = [e for e in EPISODES if e not in VAL + VAL_NEW]
 
 # row index of the last frame of each row's episode, to pad chunks
 ep = df.episode_index.to_numpy()
@@ -85,28 +107,49 @@ def unnormalize_action(a):
     return a * ACTION_STD + ACTION_MEAN
 
 
-def make_dataset(episodes=EPISODES):
+def make_dataset(spec):
+    """one LeRobotDataset, from an entry of SETS"""
     offsets = [] # s ahead of current frame, one per action chunk
     for i in range(CHUNK):
         offsets.append(i / FPS)
     ds = LeRobotDataset(
-        REPO_ID,
-        root=ROOT,
-        episodes=episodes,
+        "conjeevaram/" + spec["name"],
+        root=spec["root"],
+        episodes=spec["episodes"],
         return_uint8=True, # uint8 CHW
         delta_timestamps={"action": offsets},
     )
     assert ds.fps == FPS, f"{ds.fps} VS {FPS}"
-    n_frames = int(df.episode_index.isin(episodes).sum())
-    assert len(ds) == n_frames, "loader and parquet disagree on frames"
+    assert len(ds) == spec["rows"], "loader and parquet disagree on frames"
     return ds
+
+
+class Frames:
+    """frames[idx] over per-dataset memmaps, as if they were one array"""
+
+    def __init__(self, maps):
+        self.maps = maps
+        self.starts = np.cumsum([0] + [len(m) for m in maps])
+
+    def __getitem__(self, idx):
+        idx = np.asarray(idx)
+        which = np.searchsorted(self.starts, idx, side="right") - 1
+        if idx.ndim == 0:
+            return self.maps[which][idx - self.starts[which]]
+        out = np.empty((len(idx), *self.maps[0].shape[1:]), dtype=np.uint8)
+        for k, m in enumerate(self.maps):
+            here = which == k
+            out[here] = m[idx[here] - self.starts[k]]
+        return out
 
 
 def load_frames():
     """memmapped uint8 frames per camera, rows in df order"""
     frames = {}
     for c in CAMERAS:
-        frames[c] = np.load(ROOT / f"frames_{c}.npy", mmap_mode="r")
+        maps = [np.load(s["root"] / f"frames_{c}.npy", mmap_mode="r") for s in SETS]
+        frames[c] = Frames(maps)
+        assert frames[c].starts[-1] == len(df)
     return frames
 
 
@@ -116,9 +159,9 @@ def get_batch(frames, idx, chunk):
     idx = np.sort(idx) # sorted reads are faster from disk
     images = {}
     for c in CAMERAS:
-        images[c] = frames[c][idx] # (B, H, W, 3) uint8
-    ahead = idx[:, None] + np.arange(chunk)  # (B, chunk) row indices
-    end = last[idx][:, None]  # (B, 1)
+        images[c] = frames[c][idx]
+    ahead = idx[:, None] + np.arange(chunk)
+    end = last[idx][:, None]
     return {
         "images": images,
         "state": all_state[idx], # (B, 6)
@@ -139,10 +182,12 @@ def batches(batch_size, chunk, seed, episodes=EPISODES):
 
 
 if __name__ == "__main__":
-    print(
-        f"{len(EPISODES)} episodes, {len(df):,} frames "
-        f"({len(df) / FPS / 60:.1f} min), excluded {EXCLUDE}"
-    )
+    for spec in SETS:
+        print(
+            f"{spec['name']}: {len(spec['episodes'])} episodes, {spec['rows']:,} frames "
+            f"({spec['rows'] / FPS / 60:.1f} min)"
+        )
+    print(f"TRAIN {len(TRAIN)}  VAL {len(VAL)}  VAL_NEW {len(VAL_NEW)}")
     print(f"state  mean {STATE_MEAN.round(1)}  std {STATE_STD.round(1)}")
     print(f"action mean {ACTION_MEAN.round(1)}  std {ACTION_STD.round(1)}")
     B, K = 4, 3

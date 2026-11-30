@@ -4,6 +4,8 @@ random frames from a memmap instead of seeking into AV1 video
 it was super slow before.
 """
 
+import sys
+
 import numpy as np
 from torch.utils.data import DataLoader
 
@@ -13,8 +15,8 @@ H, W = 480, 640
 B = 64
 
 
-def path(camera):
-    return data.ROOT / f"frames_{camera}.npy"
+def path(spec, camera):
+    return spec["root"] / f"frames_{camera}.npy"
 
 
 def collate(items):
@@ -29,12 +31,16 @@ def collate(items):
 
 
 if __name__ == "__main__":
-    ds = data.make_dataset()
+    names = [s["name"] for s in data.SETS]
+    if len(sys.argv) != 2 or sys.argv[1] not in names:
+        sys.exit(f"usage: python -m tools.prepare <dataset>  (one of {names})")
+    spec = data.SETS[names.index(sys.argv[1])]
+    ds = data.make_dataset(spec)
     N = len(ds)
     out = {}
     for c in data.CAMERAS:
         out[c] = np.lib.format.open_memmap(
-            path(c), mode="w+", dtype=np.uint8, shape=(N, H, W, 3)
+            path(spec, c), mode="w+", dtype=np.uint8, shape=(N, H, W, 3)
         )
     loader = DataLoader(
         ds,
@@ -55,12 +61,12 @@ if __name__ == "__main__":
     for c in data.CAMERAS:
         out[c].flush()
 
-    # spot check against a fresh decode, and that row order matches df
+    # spot check against a fresh decode, and that row order matches this dataset's rows
     for i in np.random.default_rng(0).integers(0, N, 20):
         item = ds[int(i)]
-        assert np.allclose(item["action"][0].numpy(), data.all_action[i])
+        assert np.allclose(item["action"][0].numpy(), spec["action"][i])
         for c in data.CAMERAS:
-            frames = np.load(path(c), mmap_mode="r")
+            frames = np.load(path(spec, c), mmap_mode="r")
             chw = item[f"observation.images.{c}"].numpy()
             assert (frames[i] == chw.transpose(1, 2, 0)).all(), (c, i)
     print("\nverified")

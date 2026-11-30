@@ -2,6 +2,7 @@
 act implementation!
 """
 
+import json
 import pickle
 import time
 from dataclasses import asdict
@@ -14,6 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+import wandb
 from tools import data, resnet
 
 # training knobs
@@ -21,10 +23,13 @@ BATCH, STEPS = 16, 20_000
 LR, LR_BACKBONE = 1e-4, 1e-5 # 10x lower lr for pretrained resnet, set to 0 to freeze
 KL_WEIGHT = 10.0 # beta in the CVAE loss
 CROP_PAD = 8 # random pixel shift during training to prevent memorizing static backgrounds
-EVAL_EVERY, SAVE_EVERY = 500, 5000
+EVAL_EVERY, SAVE_EVERY = 500, 1000
 OVERFIT = False # if true, train on a single batch as a sanity check
 SEED = 0
-OUT = Path("outputs/act")
+OUT = Path("outputs") / f"act_{time.strftime('%Y%m%d_%H%M%S')}"  # new dir per launch
+WANDB = True # false means console and log.jsonl only
+PROJECT = "manipulation"
+RUN = "act-finetune" if LR_BACKBONE > 0 else "act-frozen"
 
 
 def sincos_1d(n, dim):
@@ -218,7 +223,7 @@ def make_optimizer():
                 "head": optax.adamw(LR, weight_decay=1e-4, mask=decay_mask),
                 "backbone": backbone_opt,
             },
-            lambda p: {k: jax.tree.map(lambda _: k, v) for k, v in p.items()},
+            lambda p: {k: jax.tree.map(lambda _, k=k: k, v) for k, v in p.items()},
         ),
     )
 
@@ -245,10 +250,40 @@ def save(head, params, backbone_stats, step, name=None):
         pickle.dump(ckpt, f)
 
 
+def log(step, **metrics):
+    parts = [f"step {step}"]
+    for name, value in metrics.items():
+        if isinstance(value, float):
+            parts.append(f"{name} {value:.4f}")
+        else:
+            parts.append(f"{name} {value}")
+    line = "  ".join(parts)
+    print(line, flush=True)
+    with open(OUT / "console.log", "a") as f:
+        f.write(line + "\n")
+    with open(OUT / "log.jsonl", "a") as f:
+        f.write(json.dumps({"step": step, **metrics}) + "\n")
+    wandb.log(metrics, step=step)
+
+
 def main():
     body, backbone_vars = resnet.load()
     backbone_stats = {k: v for k, v in backbone_vars.items() if k != "params"}
     head = ACT()
+    OUT.mkdir(parents=True, exist_ok=True)
+    print(f"writing to {OUT}", flush=True)
+    open(OUT / "log.jsonl", "w").close()
+
+    wandb.init(
+        mode="online" if WANDB else "disabled",
+        project=PROJECT,
+        name=RUN,
+        config={
+            "BATCH": BATCH, "STEPS": STEPS, "LR": LR, "LR_BACKBONE": LR_BACKBONE,
+            "KL_WEIGHT": KL_WEIGHT, "CROP_PAD": CROP_PAD, "SEED": SEED,
+            "OVERFIT": OVERFIT, **asdict(head),
+        },
+    )
     tx = make_optimizer()
 
     def loss_fn(params, batch, key):
@@ -261,7 +296,7 @@ def main():
             train=True, rngs={"dropout": k_drop},
         ))
         l1 = l1_loss(pred, batch["action"], batch["is_pad"])
-        # KL pulls the encoder toward N(0, I) so z = 0 is valid at test time
+        # kl pulls the encoder toward normal dist so z = 0 is valid at test time
         kl = (-0.5 * (1 + logvar - mu**2 - jnp.exp(logvar)).sum(-1)).mean()
         return l1 + KL_WEIGHT * kl, (l1, kl)
 
@@ -272,20 +307,31 @@ def main():
         return optax.apply_updates(params, updates), opt_state, l1, kl
 
     @jax.jit
-    def eval_loss(params, batch):
+    def predict(params, batch):
+        """action chunk at test time (z = 0)"""
         feats, state = extract_features(body, params["backbone"], backbone_stats, batch)
         pred, _, _ = cast(
             tuple[Any, Any, Any],
             head.apply({"params": params["head"]}, feats, state, train=False),
         )
-        return l1_loss(pred, batch["action"], batch["is_pad"])
+        return pred
 
     def evaluate(params, batches):
-        return float(np.mean([eval_loss(params, b) for b in batches]))
+        return float(np.mean([
+            l1_loss(predict(params, b), b["action"], b["is_pad"]) for b in batches
+        ]))
 
     train_iter = data.batches(BATCH, head.chunk, SEED, episodes=data.TRAIN)
-    val_iter = data.batches(BATCH, head.chunk, SEED + 1, episodes=data.VAL)
-    val_batches = [next(val_iter) for _ in range(10)]
+
+    eval_sets = {
+        "val": (data.VAL, SEED + 1),
+        "val_new": (data.VAL_NEW, SEED + 2),
+    }
+    eval_batches = {}
+    for name, (episodes, seed) in eval_sets.items():
+        it = data.batches(BATCH, head.chunk, seed, episodes=episodes)
+        eval_batches[name] = [next(it) for _ in range(10)]
+    val_batches = eval_batches["val"]
 
     # calibrate loss scale with two trivial baselines (mean, and continue action)
     zero, copy = [], []
@@ -294,7 +340,7 @@ def main():
         hold = data.normalize_action(b["state"])[:, None]
         zero.append(masked_mean(np.abs(b["action"]).mean(-1), keep))
         copy.append(masked_mean(np.abs(b["action"] - hold).mean(-1), keep))
-    print(f"baselines on val: mean {np.mean(zero):.3f}  hold state {np.mean(copy):.3f}")
+    log(0, baseline_mean=float(np.mean(zero)), baseline_hold=float(np.mean(copy)))
 
     batch = next(train_iter)
     assert batch["action"].shape == (BATCH, head.chunk, head.action_dim)
@@ -307,7 +353,7 @@ def main():
     opt_state = tx.init(params)
     n_head = sum(x.size for x in jax.tree.leaves(params["head"]))
     n_body = sum(x.size for x in jax.tree.leaves(params["backbone"]))
-    print(f"parameters: head {n_head:,}  backbone {n_body:,} (finetune={LR_BACKBONE > 0})")
+    log(0, params_head=n_head, params_backbone=n_body)
 
     best_val = float("inf")
     t0 = time.time()
@@ -319,17 +365,19 @@ def main():
         if step % 50 == 0:
             l1 = float(l1) # forces jax to finish gpu work so the step timing below is accurate
             ms = (time.time() - t0) / 50 * 1000
-            print(f"step {step}  l1 {l1:.4f}  kl {float(kl):.3f}  {ms:.0f} ms/step")
+            log(step, l1=l1, kl=float(kl), ms=ms)
             t0 = time.time()
         if step % EVAL_EVERY == 0:
-            val = evaluate(params, val_batches)
-            print(f"step {step}  val {val:.4f}")
-            if val < best_val:
-                best_val = val
+            scores = {n: evaluate(params, b) for n, b in eval_batches.items()}
+            val, val_new = scores["val"], scores["val_new"]
+            log(step, **scores)
+            if val + val_new < best_val:
+                best_val = val + val_new
                 save(head, params, backbone_stats, step, name="best.pkl")
         if step % SAVE_EVERY == 0:
             save(head, params, backbone_stats, step)
     save(head, params, backbone_stats, STEPS)
+    wandb.finish()
 
 
 if __name__ == "__main__":
